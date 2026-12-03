@@ -164,7 +164,12 @@ final class TrafficLimiter: ObservableObject {
                 }
                 return
             }
-            DispatchQueue.main.async { completion(true) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { completion(true); return }
+                // 상태의 단일 정본: 성공 시점에만 켜고, stop 완료 시점에만 끈다.
+                self.isEnabled = true
+                completion(true)
+            }
         }
     }
 
@@ -182,14 +187,33 @@ final class TrafficLimiter: ObservableObject {
         try? handle.close()
     }
 
-    func stop(completion: @escaping () -> Void) {
+    func stop(completion: @escaping () -> Void = {}) {
         guard isEnabled else { completion(); return }
         send(.exit)
         let fifoPath = self.fifoPath
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            for _ in 0..<20 {
-                if !Self.isFIFO(at: fifoPath) { break }
-                Thread.sleep(forTimeInterval: 0.05)
+            var stopped = false
+            for _ in 0..<150 { // EXIT 후 최대 15초 대기
+                if !Self.isFIFO(at: fifoPath) { stopped = true; break }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if !stopped {
+                Self.terminateHelper()
+                for _ in 0..<20 {
+                    if !Self.isFIFO(at: fifoPath) { stopped = true; break }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
+            if !stopped {
+                // 별도 정리 로직 없이 번들 uninstall.sh의 --root-only 경로를 재사용한다.
+                Self.uninstall(rootOnly: true) { _, _ in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.process = nil
+                        self?.isEnabled = false
+                        completion()
+                    }
+                }
+                return
             }
             DispatchQueue.main.async { [weak self] in
                 self?.process = nil
@@ -203,24 +227,26 @@ final class TrafficLimiter: ObservableObject {
         Self.shutdown()
     }
 
-    /// 앱 종료 시 main actor 밖에서도 호출할 수 있는 최소 정리 경로.
+    /// 앱 종료 시 main actor 밖에서도 호출할 수 있는 정리 경로.
     nonisolated static func shutdown() {
-        guard let handle = writableHelperHandle() else { return }
-        try? handle.write(contentsOf: Data(LimiterCommand.exit.wireText.utf8))
-        try? handle.close()
+        guard helperIsAlive() else { return }
+        if let handle = writableHelperHandle() {
+            try? handle.write(contentsOf: Data(LimiterCommand.exit.wireText.utf8))
+            try? handle.close()
+            return
+        }
+        // 헬퍼가 떠 있는데 EXIT 전송이 실패하면 같은 번들 스크립트로 폴백한다.
+        guard let task = uninstallTask(rootOnly: true) else { return }
+        try? task.run()
+        task.waitUntilExit()
     }
 
     /// 번들된 uninstall.sh를 단일 정본으로 실행한다. 성공 여부와 출력을 돌려준다.
-    nonisolated static func uninstall(completion: @escaping (Bool, String) -> Void) {
-        guard let script = Bundle.main.resourceURL?.appendingPathComponent("uninstall.sh").path,
-              FileManager.default.fileExists(atPath: script) else {
+    nonisolated static func uninstall(rootOnly: Bool = false, completion: @escaping (Bool, String) -> Void) {
+        guard let task = uninstallTask(rootOnly: rootOnly) else {
             completion(false, "번들에서 uninstall.sh를 찾지 못했습니다.")
             return
         }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = [script, "--yes"]
         let output = Pipe()
         task.standardOutput = output
         task.standardError = output
@@ -240,6 +266,27 @@ final class TrafficLimiter: ObservableObject {
             let ok = task.terminationStatus == 0
             DispatchQueue.main.async { completion(ok, text) }
         }
+    }
+
+    /// 번들 uninstall.sh 실행 프로세스. 정리 로직은 스크립트 한 곳에만 둔다.
+    private nonisolated static func uninstallTask(rootOnly: Bool) -> Process? {
+        guard let script = Bundle.main.resourceURL?.appendingPathComponent("uninstall.sh").path,
+              FileManager.default.fileExists(atPath: script) else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = rootOnly ? [script, "--yes", "--root-only"] : [script, "--yes"]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        return task
+    }
+
+    /// 정리되지 않은 헬퍼에 TERM을 보낸다. 헬퍼의 trap이 cleanup을 한 번만 실행한다.
+    private nonisolated static func terminateHelper() {
+        let pidPath = "/private/var/run/trafficcontrol/pid"
+        guard let text = try? String(contentsOfFile: pidPath, encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0 else { return }
+        kill(pid, SIGTERM)
     }
 
     /// FIFO가 실제 파이프이고 헬퍼가 살아 있을 때만 쓰기 핸들을 돌려준다.

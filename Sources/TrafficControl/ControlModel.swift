@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import SpeedControlCore
@@ -33,7 +34,8 @@ final class ControlModel: ObservableObject {
         static let split = "split"
     }
 
-    @Published var isEnabled = false
+    /// 상태의 단일 정본은 TrafficLimiter.isEnabled. 뷰는 이 계산 값만 본다.
+    var isEnabled: Bool { limiter.isEnabled }
     @Published var split: Bool {
         didSet { defaults.set(split, forKey: Key.split) }
     }
@@ -48,6 +50,7 @@ final class ControlModel: ObservableObject {
 
     private let limiter = TrafficLimiter.shared
     private let defaults = UserDefaults.standard
+    private var limiterCancellable: AnyCancellable?
 
     init() {
         let stored = defaults.integer(forKey: Key.maxLimit)
@@ -63,6 +66,11 @@ final class ControlModel: ObservableObject {
         upload = Speed(kbps: up)
         downloadText = String(down)
         uploadText = String(up)
+
+        // 모든 저장 프로퍼티 초기화 뒤에 헬퍼 상태 구독을 건다.
+        limiterCancellable = limiter.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
     var availablePresets: [Preset] {
@@ -164,13 +172,13 @@ final class ControlModel: ObservableObject {
 
     func toggle() {
         if isEnabled {
-            limiter.stop { [weak self] in self?.isEnabled = false }
+            // 상태는 limiter.stop이 정리 완료 시점에만 내린다.
+            limiter.stop()
             return
         }
         message = nil
         limiter.start(download: download, upload: upload) { [weak self] succeeded in
             guard let self else { return }
-            self.isEnabled = succeeded
             if !succeeded { self.message = self.limiter.lastError }
         }
     }
