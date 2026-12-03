@@ -13,6 +13,7 @@ struct ContentView: View {
                         .foregroundStyle(model.isEnabled ? Theme.active : Theme.secondary)
                 }
                 .toggleStyle(.switch)
+                .disabled(model.isStarting || model.isStopping)
                 Spacer()
                 Toggle("Split Up/Down", isOn: $model.split)
                     .toggleStyle(.checkbox)
@@ -23,6 +24,17 @@ struct ContentView: View {
                 Label(model.statusText, systemImage: "checkmark.circle.fill")
                     .font(.callout)
                     .foregroundStyle(Theme.active)
+            }
+
+            if model.hasStaleState {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("이전 제한 상태가 남아 있을 수 있습니다.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.error)
+                    Button("이전 제한 정리…") { model.cleanupStaleState() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
             }
 
             Divider()
@@ -110,6 +122,10 @@ struct ContentView: View {
             }
             Slider(value: model.speedBinding(direction), in: 100...Double(model.maxLimit), step: 100)
                 .tint(direction == .download ? Theme.download : Theme.upload)
+            Text(model.value(for: direction).displayText)
+                .font(.caption)
+                .foregroundStyle(Theme.secondary)
+                .monospacedDigit()
         }
     }
 }

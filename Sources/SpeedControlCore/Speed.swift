@@ -10,9 +10,6 @@ public struct Speed: Equatable, Sendable {
     public static let minKbps = 100
     /// 헬퍼가 받아들일 수 있는 절대 상한(10 Gbps). 설정으로 바꾸는 상한과 별개다.
     public static let hardMaxKbps = 10_000_000
-    /// 이전 버전과 호환되는 기본 상한(1 Gbps).
-    public static let maxKbps = 1_000_000
-
     public let kbps: Int
 
     /// 범위를 벗어난 값은 경계값으로 보정한다. UI 슬라이더처럼 항상 유효한 값이 필요한 곳에서 쓴다.

@@ -36,6 +36,9 @@ final class ControlModel: ObservableObject {
 
     /// 상태의 단일 정본은 TrafficLimiter.isEnabled. 뷰는 이 계산 값만 본다.
     var isEnabled: Bool { limiter.isEnabled }
+    var isStarting: Bool { limiter.isStarting }
+    var isStopping: Bool { limiter.isStopping }
+    var hasStaleState: Bool { limiter.hasStaleState }
     @Published var split: Bool {
         didSet { defaults.set(split, forKey: Key.split) }
     }
@@ -60,13 +63,16 @@ final class ControlModel: ObservableObject {
         maxLimitText = String(limit)
         split = defaults.bool(forKey: Key.split)
 
-        let down = Speed.clamp(defaults.integer(forKey: Key.lastDownload), limit: limit)
-        let up = Speed.clamp(defaults.integer(forKey: Key.lastUpload), limit: limit)
+        let storedDown = defaults.object(forKey: Key.lastDownload) == nil
+            ? 100_000 : defaults.integer(forKey: Key.lastDownload)
+        let storedUp = defaults.object(forKey: Key.lastUpload) == nil
+            ? 100_000 : defaults.integer(forKey: Key.lastUpload)
+        let down = Speed.clamp(storedDown, limit: limit)
+        let up = Speed.clamp(storedUp, limit: limit)
         download = Speed(kbps: down)
         upload = Speed(kbps: up)
         downloadText = String(down)
         uploadText = String(up)
-
         // 모든 저장 프로퍼티 초기화 뒤에 헬퍼 상태 구독을 건다.
         limiterCancellable = limiter.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -91,6 +97,7 @@ final class ControlModel: ObservableObject {
         let next = Speed.clamp(value, limit: Speed.hardMaxKbps)
         maxLimit = next
         maxLimitText = String(next)
+        defaults.set(next, forKey: Key.maxLimit)
         set(Speed(kbps: Speed.clamp(download.kbps, limit: next)), for: .download)
         set(Speed(kbps: Speed.clamp(upload.kbps, limit: next)), for: .upload)
     }
@@ -142,8 +149,7 @@ final class ControlModel: ObservableObject {
         }
         if speed.kbps > maxLimit {
             let option = MaxLimitOption.allCases.first { $0.rawValue >= speed.kbps }
-            maxLimit = option?.rawValue ?? Speed.hardMaxKbps
-            maxLimitText = String(maxLimit)
+            setMaxLimit(option?.rawValue ?? Speed.hardMaxKbps)
         }
         message = nil
         set(speed, for: direction)
@@ -180,6 +186,19 @@ final class ControlModel: ObservableObject {
         limiter.start(download: download, upload: upload) { [weak self] succeeded in
             guard let self else { return }
             if !succeeded { self.message = self.limiter.lastError }
+        }
+    }
+
+    /// 청소는 사용자가 명시적으로 누른 경우에만 관리자 권한을 요청한다.
+    func cleanupStaleState() {
+        TrafficLimiter.uninstall(rootOnly: true) { [weak self] succeeded, output in
+            guard let self else { return }
+            self.limiter.refreshStaleState()
+            if !succeeded || self.limiter.hasStaleState {
+                self.message = output.isEmpty ? "이전 제한 상태를 정리하지 못했습니다." : output
+            } else {
+                self.message = nil
+            }
         }
     }
 
