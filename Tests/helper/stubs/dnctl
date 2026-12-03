@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+root=${STUB_ROOT:?}
+printf 'dnctl %s\n' "$*" >> "$root/log"
+db="$root/pipes"
+touch "$db"
+
+if [ "$1" = list ]; then
+  cat "$db"
+  exit 0
+fi
+
+[ "$1" = pipe ] && [ "$#" -ge 3 ] || exit 91
+pipe=$2
+action=$3
+case "$action" in
+  config)
+    value=${5-}
+    if [ "${STUB_FAIL_CONFIG_PIPE:-}" = "$pipe" ]; then
+      printf '%s: external allocation\n' "$pipe" >> "$db"
+      exit 93
+    fi
+    grep -v "^$pipe:" "$db" > "$db.tmp" || true
+    printf '%s: %s\n' "$pipe" "$value" >> "$db.tmp"
+    mv "$db.tmp" "$db"
+    ;;
+  delete)
+    grep -v "^$pipe:" "$db" > "$db.tmp" || true
+    mv "$db.tmp" "$db"
+    ;;
+  *) echo "unexpected dnctl action: $action" >&2; exit 92 ;;
+esac

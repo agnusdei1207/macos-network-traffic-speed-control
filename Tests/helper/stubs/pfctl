@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+root=${STUB_ROOT:?}
+printf 'pfctl %s\n' "$*" >> "$root/log"
+
+case "$*" in
+  "-s info")
+    if [ -f "$root/pf-enabled" ]; then
+      echo "Status: Enabled"
+    else
+      echo "Status: Disabled"
+    fi
+    ;;
+  "-sa")
+    if [ -f "$root/live-anchor-hook" ]; then cat "$root/live-anchor-hook"; fi
+    ;;
+  "-a "*"-sr")
+    if [ -f "$root/anchor-rules" ]; then cat "$root/anchor-rules"; fi
+    ;;
+  "-a "*"-F all")
+    if [ -f "$root/fail-flush" ]; then exit 93; fi
+    : > "$root/anchor-rules"
+    if [ -f "$root/slow-cleanup" ]; then sleep 0.4; fi
+    ;;
+  "-a "*"-f "*)
+    for file do :; done
+    cp "$file" "$root/anchor-rules"
+    ;;
+  *)
+    echo "unexpected pfctl arguments: $*" >&2
+    exit 90
+    ;;
+esac

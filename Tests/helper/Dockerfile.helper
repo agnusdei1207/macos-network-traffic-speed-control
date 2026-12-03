@@ -1,0 +1,11 @@
+FROM alpine:3.22
+
+RUN apk add --no-cache bash coreutils grep procps
+WORKDIR /work
+COPY scripts/helper.sh scripts/helper.sh
+COPY scripts/uninstall.sh scripts/uninstall.sh
+COPY Tests/helper/run.sh Tests/helper/run.sh
+COPY Tests/helper/stubs Tests/helper/stubs
+RUN chmod +x scripts/helper.sh scripts/uninstall.sh Tests/helper/run.sh Tests/helper/stubs/*
+
+CMD ["bash", "Tests/helper/run.sh"]
