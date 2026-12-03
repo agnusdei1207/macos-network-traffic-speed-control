@@ -1,18 +1,102 @@
+import AppKit
 import Foundation
 import SwiftUI
 import SpeedControlCore
 
+/// 슬라이더 상한으로 고를 수 있는 값들. 직접 입력은 이 목록 밖의 값도 허용한다.
+enum MaxLimitOption: Int, CaseIterable, Identifiable {
+    case m1 = 1_000
+    case m10 = 10_000
+    case m100 = 100_000
+    case g1 = 1_000_000
+    case g10 = 10_000_000
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .m1: return "1 Mbps"
+        case .m10: return "10 Mbps"
+        case .m100: return "100 Mbps"
+        case .g1: return "1 Gbps"
+        case .g10: return "10 Gbps"
+        }
+    }
+}
+
 @MainActor
 final class ControlModel: ObservableObject {
+    private enum Key {
+        static let maxLimit = "maxLimit"
+        static let lastDownload = "lastDownload"
+        static let lastUpload = "lastUpload"
+        static let split = "split"
+    }
+
     @Published var isEnabled = false
-    @Published var split = false
-    @Published var download = Speed(kbps: 100_000)
-    @Published var upload = Speed(kbps: 100_000)
-    @Published var downloadText = "100000"
-    @Published var uploadText = "100000"
+    @Published var split: Bool {
+        didSet { defaults.set(split, forKey: Key.split) }
+    }
+    @Published var maxLimit: Int
+    @Published var download: Speed
+    @Published var upload: Speed
+    @Published var downloadText: String
+    @Published var uploadText: String
+    @Published var maxLimitText: String
+    @Published var confirmUninstall = false
     @Published var message: String?
 
     private let limiter = TrafficLimiter.shared
+    private let defaults = UserDefaults.standard
+
+    init() {
+        let stored = defaults.integer(forKey: Key.maxLimit)
+        let limit = (Speed.minKbps...Speed.hardMaxKbps).contains(stored)
+            ? stored : MaxLimitOption.g1.rawValue
+        maxLimit = limit
+        maxLimitText = String(limit)
+        split = defaults.bool(forKey: Key.split)
+
+        let down = Speed.clamp(defaults.integer(forKey: Key.lastDownload), limit: limit)
+        let up = Speed.clamp(defaults.integer(forKey: Key.lastUpload), limit: limit)
+        download = Speed(kbps: down)
+        upload = Speed(kbps: up)
+        downloadText = String(down)
+        uploadText = String(up)
+    }
+
+    var availablePresets: [Preset] {
+        Preset.allCases.filter { $0.speed.kbps <= maxLimit }
+    }
+
+    var statusText: String {
+        split
+            ? "Down \(download.displayText) · Up \(upload.displayText)"
+            : "Active \(download.displayText)"
+    }
+
+    func maxLimitBinding() -> Binding<Int> {
+        Binding(get: { self.maxLimit }, set: { self.setMaxLimit($0) })
+    }
+
+    func setMaxLimit(_ value: Int) {
+        let next = Speed.clamp(value, limit: Speed.hardMaxKbps)
+        maxLimit = next
+        maxLimitText = String(next)
+        set(Speed(kbps: Speed.clamp(download.kbps, limit: next)), for: .download)
+        set(Speed(kbps: Speed.clamp(upload.kbps, limit: next)), for: .upload)
+    }
+
+    func commitMaxLimitText() {
+        guard let value = Int(maxLimitText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (Speed.minKbps...Speed.hardMaxKbps).contains(value) else {
+            message = "100 ~ 10,000,000 사이의 숫자를 입력하세요."
+            maxLimitText = String(maxLimit)
+            return
+        }
+        message = nil
+        setMaxLimit(value)
+    }
 
     func speedBinding(_ direction: Direction) -> Binding<Double> {
         Binding(
@@ -45,23 +129,31 @@ final class ControlModel: ObservableObject {
 
     func commitText(for direction: Direction) {
         guard let speed = Speed(text: text(for: direction)) else {
-            message = "100 ~ 1,000,000 사이의 숫자를 입력하세요."
+            message = "100 ~ 10,000,000 사이의 숫자를 입력하세요."
             return
+        }
+        if speed.kbps > maxLimit {
+            let option = MaxLimitOption.allCases.first { $0.rawValue >= speed.kbps }
+            maxLimit = option?.rawValue ?? Speed.hardMaxKbps
+            maxLimitText = String(maxLimit)
         }
         message = nil
         set(speed, for: direction)
     }
 
     func set(_ speed: Speed, for direction: Direction) {
+        let value = Speed(kbps: Speed.clamp(speed.kbps, limit: maxLimit))
         switch direction {
         case .download:
-            download = speed
-            downloadText = String(speed.kbps)
-            limiter.send(.set(.download, speed))
+            download = value
+            downloadText = String(value.kbps)
+            defaults.set(value.kbps, forKey: Key.lastDownload)
+            limiter.send(.set(.download, value))
         case .upload:
-            upload = speed
-            uploadText = String(speed.kbps)
-            limiter.send(.set(.upload, speed))
+            upload = value
+            uploadText = String(value.kbps)
+            defaults.set(value.kbps, forKey: Key.lastUpload)
+            limiter.send(.set(.upload, value))
         }
     }
 
@@ -80,6 +172,18 @@ final class ControlModel: ObservableObject {
             guard let self else { return }
             self.isEnabled = succeeded
             if !succeeded { self.message = self.limiter.lastError }
+        }
+    }
+
+    /// 번들 uninstall.sh가 앱 이동까지 담당한다. 성공하면 앱만 종료한다.
+    func uninstall() {
+        TrafficLimiter.uninstall { [weak self] succeeded, output in
+            guard let self else { return }
+            if succeeded {
+                NSApp.terminate(nil)
+            } else {
+                self.message = output.isEmpty ? "삭제에 실패했습니다." : output
+            }
         }
     }
 }

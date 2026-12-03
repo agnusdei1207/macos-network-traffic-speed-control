@@ -5,6 +5,9 @@ cd "$(dirname "$0")"
 APP="TrafficControl"
 IMAGE="ntsc-core-check-$$"
 
+# 삭제 스크립트는 번들 정본이므로 패키징 전에 존재를 확인한다.
+[ -f scripts/uninstall.sh ] || { echo "scripts/uninstall.sh가 없습니다." >&2; exit 1; }
+
 # 이 태스크가 만든 이미지만 제거한다. 광역 prune은 쓰지 않는다.
 cleanup() { docker image rm -f "$IMAGE" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
