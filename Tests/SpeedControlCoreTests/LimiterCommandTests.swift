@@ -18,7 +18,7 @@ final class LimiterCommandTests: XCTestCase {
     }
 
     func testRejectsAnythingOutsideTheProtocol() {
-        for text in ["", "EXIT 1", "DOWN", "DOWN 99", "DOWN 1000001", "DOWN -1", "DOWN abc", "DROP 1000", "DOWN 1000 EXTRA", "DOWN 1000; rm -rf /"] {
+        for text in ["", "EXIT 1", "DOWN", "DOWN 99", "DOWN 10000001", "DOWN -1", "DOWN abc", "DROP 1000", "DOWN 1000 EXTRA", "DOWN 1000; rm -rf /"] {
             XCTAssertNil(LimiterCommand(wireText: text), "must reject: \(text)")
         }
     }

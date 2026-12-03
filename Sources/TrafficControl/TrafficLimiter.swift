@@ -16,49 +16,87 @@ final class TrafficLimiter: ObservableObject {
     private var process: Process?
 
     /// 관리자 권한으로 실행될 고정 스크립트. 내용에 사용자 입력이 들어가지 않는다.
-    /// 초기 대역폭과 앱 PID는 숫자 인자로만 전달한다.
+    /// uid(소유권), appPID(생존 판정), down/up(대역폭)을 분리해 넘긴다.
     private nonisolated static let helperScript = #"""
     #!/bin/sh
     set -eu
     dir=/private/var/run/trafficcontrol
     fifo=$dir/cmd
     pidfile=$dir/pid
-    owner=$1
-    down=$2
-    up=$3
+    pfconf=$dir/pf.conf
+    pfstate=$dir/pf_was_enabled
+    anchorconf=$dir/anchor.conf
+    anchor=com.agnusdei.trafficcontrol
+
+    uid=$1
+    appPID=$2
+    down=$3
+    up=$4
 
     valid() {
       case "$1" in ''|*[!0-9]*) return 1 ;; esac
-      [ "$1" -ge 100 ] && [ "$1" -le 1000000 ]
+      [ "$1" -ge 100 ] && [ "$1" -le 10000000 ]
     }
 
+    case "$uid" in ''|*[!0-9]*) exit 2 ;; esac
+    case "$appPID" in ''|*[!0-9]*) exit 2 ;; esac
+    valid "$down" && valid "$up" || exit 2
+
+    cleaned=0
     cleanup() {
+      [ "$cleaned" -eq 1 ] && return
+      cleaned=1
+      trap - EXIT TERM INT HUP
+      if [ -n "${watchdog:-}" ]; then kill "$watchdog" 2>/dev/null || true; fi
+      /sbin/pfctl -a "$anchor" -F all 2>/dev/null || true
       /sbin/pfctl -f /etc/pf.conf 2>/dev/null || true
-      /usr/sbin/dnctl -q flush 2>/dev/null || true
-      rm -f "$fifo" "$pidfile"
+      /usr/sbin/dnctl pipe 1 delete 2>/dev/null || true
+      /usr/sbin/dnctl pipe 2 delete 2>/dev/null || true
+      if [ -f "$pfstate" ] && [ "$(cat "$pfstate")" = no ]; then
+        /sbin/pfctl -d 2>/dev/null || true
+      fi
+      rm -f "$fifo" "$pidfile" "$pfconf" "$pfstate" "$anchorconf" 2>/dev/null || true
+      rmdir "$dir" 2>/dev/null || true
     }
     trap cleanup EXIT
     trap 'exit 0' TERM INT HUP
 
-    valid "$down" && valid "$up" || exit 2
-
     mkdir -p "$dir"
-    chmod 700 "$dir"
-    rm -f "$fifo"
+    # root 소유·목록 비공개. 앱이 FIFO를 쓸 수 있도록 search 비트만 준다.
+    chmod 711 "$dir"
+    rm -f "$fifo" "$pidfile" "$pfconf" "$pfstate" "$anchorconf"
     /bin/mkfifo "$fifo"
-    /usr/sbin/chown "$owner:wheel" "$fifo"
+    /usr/sbin/chown "$uid:wheel" "$fifo"
     /bin/chmod 600 "$fifo"
     echo $$ > "$pidfile"
 
+    if /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -q "Status: Enabled"; then
+      echo yes > "$pfstate"
+    else
+      echo no > "$pfstate"
+    fi
+
+    # /etc/pf.conf는 읽기만 한다. 임시본에 우리 anchor 줄만 덧붙여 로드한다.
+    /bin/cat /etc/pf.conf > "$pfconf"
+    /usr/bin/printf '\n%s\n%s\n' "dummynet-anchor \"$anchor\"" "anchor \"$anchor\"" >> "$pfconf"
+    /usr/bin/printf '%s\n' \
+      'dummynet in proto { tcp, udp } from any to any pipe 1' \
+      'dummynet out proto { tcp, udp } from any to any pipe 2' > "$anchorconf"
+
+    /sbin/pfctl -a "$anchor" -f "$anchorconf"
+    /sbin/pfctl -f "$pfconf"
+    /sbin/pfctl -e 2>/dev/null || true
     /usr/sbin/dnctl pipe 1 config bw "${down}Kbit/s"
     /usr/sbin/dnctl pipe 2 config bw "${up}Kbit/s"
-    printf '%s\n' \
-      'dummynet in proto { tcp, udp } from any to any pipe 1' \
-      'dummynet out proto { tcp, udp } from any to any pipe 2' | /sbin/pfctl -f -
-    /sbin/pfctl -e 2>/dev/null || true
 
     exec 3<>"$fifo"
-    while kill -0 "$owner" 2>/dev/null; do
+    (
+      while kill -0 "$appPID" 2>/dev/null; do sleep 1; done
+      /usr/bin/printf 'EXIT\n' > "$fifo"
+    ) &
+    watchdog=$!
+
+    while kill -0 "$appPID" 2>/dev/null; do
       IFS= read -r line <&3 || continue
       case "$line" in
         EXIT) break ;;
@@ -84,7 +122,7 @@ final class TrafficLimiter: ObservableObject {
 
         let encoded = Data(Self.helperScript.utf8).base64EncodedString()
         // base64에는 따옴표·백슬래시가 없어 AppleScript 문자열로 안전하게 전달된다.
-        let command = "printf %s \(encoded) | /usr/bin/base64 -D | /bin/sh -s -- \(getuid()) \(download.kbps) \(upload.kbps)"
+        let command = "printf %s \(encoded) | /usr/bin/base64 -D | /bin/sh -s -- \(getuid()) \(getpid()) \(download.kbps) \(upload.kbps)"
         let appleScript = "do shell script \"\(command)\" with administrator privileges"
 
         let task = Process()
@@ -107,32 +145,32 @@ final class TrafficLimiter: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var ready = false
             for _ in 0..<150 { // 관리자 암호 입력 대기 최대 15초
-                if FileManager.default.fileExists(atPath: fifoPath) { ready = true; break }
+                if Self.isFIFO(at: fifoPath) { ready = true; break }
                 if !task.isRunning { break }
                 Thread.sleep(forTimeInterval: 0.1)
             }
-            guard !ready else {
-                DispatchQueue.main.async { completion(true) }
+            guard ready else {
+                let output = String(
+                    data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
+                    encoding: .utf8
+                )?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { completion(false); return }
+                    self.process = nil
+                    self.lastError = output.map { $0.isEmpty ? "관리자 권한 요청이 취소되었습니다." : $0 }
+                        ?? "헬퍼를 시작하지 못했습니다."
+                    completion(false)
+                }
                 return
             }
-            let output = String(
-                data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            )?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { completion(false); return }
-                self.process = nil
-                self.lastError = output.map { $0.isEmpty ? "관리자 권한 요청이 취소되었습니다." : $0 }
-                    ?? "헬퍼를 시작하지 못했습니다."
-                completion(false)
-            }
+            DispatchQueue.main.async { completion(true) }
         }
     }
 
     func send(_ command: LimiterCommand) {
         guard isEnabled else { return }
-        guard let handle = FileHandle(forWritingAtPath: fifoPath) else {
+        guard let handle = Self.writableHelperHandle() else {
             lastError = "헬퍼가 응답하지 않습니다."
             return
         }
@@ -150,7 +188,7 @@ final class TrafficLimiter: ObservableObject {
         let fifoPath = self.fifoPath
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             for _ in 0..<20 {
-                if !FileManager.default.fileExists(atPath: fifoPath) { break }
+                if !Self.isFIFO(at: fifoPath) { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
             DispatchQueue.main.async { [weak self] in
@@ -167,7 +205,63 @@ final class TrafficLimiter: ObservableObject {
 
     /// 앱 종료 시 main actor 밖에서도 호출할 수 있는 최소 정리 경로.
     nonisolated static func shutdown() {
+        guard let handle = writableHelperHandle() else { return }
+        try? handle.write(contentsOf: Data(LimiterCommand.exit.wireText.utf8))
+        try? handle.close()
+    }
+
+    /// 번들된 uninstall.sh를 단일 정본으로 실행한다. 성공 여부와 출력을 돌려준다.
+    nonisolated static func uninstall(completion: @escaping (Bool, String) -> Void) {
+        guard let script = Bundle.main.resourceURL?.appendingPathComponent("uninstall.sh").path,
+              FileManager.default.fileExists(atPath: script) else {
+            completion(false, "번들에서 uninstall.sh를 찾지 못했습니다.")
+            return
+        }
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = [script, "--yes"]
+        let output = Pipe()
+        task.standardOutput = output
+        task.standardError = output
+
+        do {
+            try task.run()
+        } catch {
+            completion(false, error.localizedDescription)
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let ok = task.terminationStatus == 0
+            DispatchQueue.main.async { completion(ok, text) }
+        }
+    }
+
+    /// FIFO가 실제 파이프이고 헬퍼가 살아 있을 때만 쓰기 핸들을 돌려준다.
+    /// 일반 파일이 생기는 일과 블록 쓰기를 막는다.
+    private nonisolated static func writableHelperHandle() -> FileHandle? {
         let fifo = "/private/var/run/trafficcontrol/cmd"
-        try? LimiterCommand.exit.wireText.write(toFile: fifo, atomically: false, encoding: .utf8)
+        guard isFIFO(at: fifo), helperIsAlive() else { return nil }
+        return FileHandle(forWritingAtPath: fifo)
+    }
+
+    private nonisolated static func isFIFO(at path: String) -> Bool {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return false }
+        let mode = mode_t(info.st_mode)
+        return (mode & mode_t(S_IFMT)) == mode_t(S_IFIFO)
+    }
+
+    private nonisolated static func helperIsAlive() -> Bool {
+        let pidPath = "/private/var/run/trafficcontrol/pid"
+        guard let text = try? String(contentsOfFile: pidPath, encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0 else { return false }
+        return kill(pid, 0) == 0
     }
 }
