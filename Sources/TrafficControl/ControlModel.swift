@@ -39,8 +39,12 @@ final class ControlModel: ObservableObject {
     var isStarting: Bool { limiter.isStarting }
     var isStopping: Bool { limiter.isStopping }
     var hasStaleState: Bool { limiter.hasStaleState }
+    var messageText: String? { message ?? limiter.lastError }
     @Published var split: Bool {
-        didSet { defaults.set(split, forKey: Key.split) }
+        didSet {
+            defaults.set(split, forKey: Key.split)
+            if !split { set(download, for: .upload) }
+        }
     }
     @Published var maxLimit: Int
     @Published var download: Speed
@@ -49,6 +53,8 @@ final class ControlModel: ObservableObject {
     @Published var uploadText: String
     @Published var maxLimitText: String
     @Published var confirmUninstall = false
+    @Published var isCleaningStaleState = false
+    @Published var isUninstalling = false
     @Published var message: String?
 
     private let limiter = TrafficLimiter.shared
@@ -163,6 +169,12 @@ final class ControlModel: ObservableObject {
             downloadText = String(value.kbps)
             defaults.set(value.kbps, forKey: Key.lastDownload)
             limiter.send(.set(.download, value))
+            if !split {
+                upload = value
+                uploadText = String(value.kbps)
+                defaults.set(value.kbps, forKey: Key.lastUpload)
+                limiter.send(.set(.upload, value))
+            }
         case .upload:
             upload = value
             uploadText = String(value.kbps)
@@ -191,8 +203,11 @@ final class ControlModel: ObservableObject {
 
     /// 청소는 사용자가 명시적으로 누른 경우에만 관리자 권한을 요청한다.
     func cleanupStaleState() {
+        guard !isCleaningStaleState, !isUninstalling else { return }
+        isCleaningStaleState = true
         TrafficLimiter.uninstall(rootOnly: true) { [weak self] succeeded, output in
             guard let self else { return }
+            self.isCleaningStaleState = false
             self.limiter.refreshStaleState()
             if !succeeded || self.limiter.hasStaleState {
                 self.message = output.isEmpty ? "이전 제한 상태를 정리하지 못했습니다." : output
@@ -204,11 +219,14 @@ final class ControlModel: ObservableObject {
 
     /// 번들 uninstall.sh가 앱 이동까지 담당한다. 성공하면 앱만 종료한다.
     func uninstall() {
+        guard !isUninstalling, !isCleaningStaleState else { return }
+        isUninstalling = true
         TrafficLimiter.uninstall { [weak self] succeeded, output in
             guard let self else { return }
             if succeeded {
                 NSApp.terminate(nil)
             } else {
+                self.isUninstalling = false
                 self.message = output.isEmpty ? "삭제에 실패했습니다." : output
             }
         }

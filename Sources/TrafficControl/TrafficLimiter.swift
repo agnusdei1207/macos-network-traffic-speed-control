@@ -131,6 +131,7 @@ final class TrafficLimiter: ObservableObject {
         }
         do {
             try handle.write(contentsOf: Data(command.wireText.utf8))
+            lastError = nil
         } catch {
             lastError = error.localizedDescription
         }

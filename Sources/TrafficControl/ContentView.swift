@@ -34,6 +34,7 @@ struct ContentView: View {
                     Button("이전 제한 정리…") { model.cleanupStaleState() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(model.isCleaningStaleState || model.isUninstalling)
                 }
             }
 
@@ -76,7 +77,7 @@ struct ContentView: View {
             .labelsHidden()
             .font(.caption)
 
-            if let message = model.message {
+            if let message = model.messageText {
                 Text(message).font(.caption).foregroundStyle(Theme.error)
             }
 
@@ -89,6 +90,7 @@ struct ContentView: View {
                     .controlSize(.mini)
                     .font(.caption)
                     .foregroundStyle(Theme.secondary)
+                    .disabled(model.isCleaningStaleState || model.isUninstalling)
             }
             Text("macOS Network Traffic Speed Control")
                 .font(.caption2)
