@@ -1,0 +1,73 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '릴리스 버전 (예: v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  core-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Docker로 순수 로직 빌드·테스트
+        run: docker build -t ntsc-core-check -f Dockerfile .
+      - name: 태스크 이미지 회수
+        if: always()
+        run: docker image rm -f ntsc-core-check || true
+
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 단위 테스트
+        run: swift test
+      - name: Universal 릴리스 빌드
+        run: swift build -c release --arch arm64 --arch x86_64
+      - name: 버전 결정
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=build-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 앱 번들 패키징
+        run: |
+          VERSION="${{ steps.version.outputs.version }}" \
+            bash scripts/package.sh .build/apple/Products/Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrafficControl
+          path: TrafficControl.zip
+      - name: 릴리스 생성
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Traffic Control ${{ steps.version.outputs.version }}
+          body: |
+            macOS 네트워크 트래픽 속도제어 도구입니다.
+
+            ### 설치
+            1. `TrafficControl.zip` 다운로드 후 압축 해제
+            2. `TrafficControl.app`을 Applications로 이동
+            3. 첫 실행은 우클릭 → 열기 (Gatekeeper)
+            4. 활성화 시 관리자 암호 1회 입력
+          files: TrafficControl.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
